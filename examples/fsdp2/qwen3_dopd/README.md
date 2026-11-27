@@ -151,3 +151,12 @@ torchrun --nproc_per_node 8 --nnodes 1 --node_rank 0 \
 ```
 
 本仓库的 YAML 参数解析器要求命令行覆盖项使用 `=` 形式。重复执行冒烟测试前，请先删除或移动原来的冒烟测试输出目录；训练器会拒绝覆盖已经存在 checkpoint 的目录。
+
+### 逐轮训练诊断
+
+在运行 YAML 的 `dopd` 段设置 `log_training_diagnostics: true`，训练器会将每个外层迭代的诊断写入 `training.output_dir/metrics.jsonl`。设置 `rollout_audit_iterations: -1` 可保存当前运行的每一轮，包括从已有 checkpoint 恢复后的轮次。非负整数仍表示记录全局前 N 轮，`0` 关闭 rollout 审计。全量审计要求各 rank 共用输出目录，与分布式检查点相同。
+
+- 教师和学生的熵、Top-1、Argmax Agreement、Top-16 概率质量、Top-16 交集比例与双向概率质量按实际参与 KL 的 token 位置取均值。普通教师字段使用修正后的目标。Before/After 在同一批位置上计算，包括两份分布相同的位置。Top-16 统计基于全词表概率，交集比例以 16 为分母，词表更小时使用词表大小。
+- `correction_delta` 是每个可修正位置上教师前后分布的总变差距离，再对这些位置取平均。`correction_eligible_ratio` 是可修正位置占 KL 位置的比例。分母为零时，对应字段为 `null`。`max_log_probability_difference_token` 在该轮全词表与全部 KL 位置上搜索修正后教师与学生的最大绝对 log 概率差，记录 token、两侧 log 概率、回答位置、rank 和样本序号。
+- `eos_rate` 是产生 EOS 的样本占比，`truncation_rate` 是耗尽本轮 token 预算且没有 EOS 的样本占比。`repeat_rate` 对每条回答计算 `1 - 不同 4-gram 数 / 4-gram 总数`，再按样本取平均。只统计首个 EOS 前的回答 token，少于四个 token 时取 0。
+- `rollout_audits/iteration_XXXX.jsonl` 保存题面、实际渲染的 prompt、完整回答、原始 rollout token 缓冲区、长度、EOS、重复率和 verifier 结果。`raw_response` 保留特殊标记并截止于首个 EOS（含 EOS），`raw_response_token_ids` 还包含 rollout 缓冲区中的尾部，便于复查。OPDLM 首个运行轮次还会写 `prompt_audit_iteration_XXXX.json`，供核对实际输入 token、消息角色、chat template 摘要和已渲染的系统消息。

@@ -18,6 +18,11 @@ from mindspeed_llm.experimental.dopd.core import (
     sample_intermediate_state,
     topk_forward_kl,
 )
+from mindspeed_llm.experimental.dopd.diagnostics import (
+    DISTRIBUTION_METRICS,
+    distribution_diagnostics,
+    response_diagnostics,
+)
 from mindspeed_llm.experimental.dopd.rollout import _prompt_block_attention_mask
 
 
@@ -308,10 +313,13 @@ def test_loss_projects_response_and_scores_within_reconstruction_block(
         require_visible_future=True, correction_allowed=True,
         score_chunk_size=8, cache_max_bytes=1024,
         block_alignment=reconstruct_alignment,
+        log_diagnostics=True,
     )
     assert scored == expected_future
     assert stats.loss_tokens == 2
     assert stats.eligible_positions == len(expected_future)
+    assert stats.distribution_totals.shape == (len(DISTRIBUTION_METRICS),)
+    assert stats.max_log_probability_gap[1] in state.loss_mask.nonzero().flatten().tolist()
     ids, mask, positions = student.calls[0]
     assert ids[0, 11:].tolist() == expected_tail + expected_noised
     assert positions.tolist() == [list(range(11)) + list(range(noised_position_start, 11))]
@@ -377,4 +385,29 @@ def test_future_reweighting_normalizes_and_topk_kl_backpropagates():
     loss.backward()
     assert torch.isfinite(logits.grad).all()
     assert logits.grad.abs().sum() > 0
+
+
+def test_distribution_diagnostics_records_correction_and_peak_on_loss_positions():
+    before = torch.tensor([[0.6, 0.3, 0.1], [0.4, 0.4, 0.2]]).log()
+    after = torch.tensor([[0.2, 0.2, 0.6], [0.4, 0.4, 0.2]]).log()
+    student = torch.tensor([[0.19, 0.80, 0.01], [0.3, 0.4, 0.3]]).log()
+    totals, peak = distribution_diagnostics(before, after, student, torch.tensor([2, 5]))
+    stats = dict(zip(DISTRIBUTION_METRICS, totals.tolist()))
+    assert stats["correction_delta"] == pytest.approx(0.5)
+    assert stats["teacher_top1_probability"] == pytest.approx(1.0)
+    assert stats["student_top1_probability"] == pytest.approx(1.2)
+    assert stats["teacher_mass_on_student_top16"] == pytest.approx(2.0)
+    assert stats["top16_overlap_ratio_after_correction"] == pytest.approx(2.0)
+    assert peak.tolist() == pytest.approx([
+        (after[0, 2] - student[0, 2]).item(), 2, 2, after[0, 2].item(), student[0, 2].item(),
+    ])
+
+
+def test_response_diagnostics_excludes_eos_and_trailing_tokens_from_repetition():
+    raw = [1, 1, 1, 1, 1, 9, 4, 4]
+    response, stats = response_diagnostics(raw, eos_id=9, token_cap=8)
+    assert response == [1, 1, 1, 1, 1]
+    assert stats == {"eos_generated": True, "hit_response_token_cap": False, "repeated_4gram_ratio": 0.5}
+    _, capped = response_diagnostics([1, 2, 3], eos_id=9, token_cap=3)
+    assert capped == {"eos_generated": False, "hit_response_token_cap": True, "repeated_4gram_ratio": 0.0}
 

@@ -17,6 +17,7 @@ from .core import (
     response_block_end,
     topk_forward_kl,
 )
+from .diagnostics import distribution_diagnostics
 
 
 @dataclass
@@ -27,6 +28,8 @@ class LossStats:
     scored_branches: int = 0
     skipped_no_visible_future: int = 0
     skipped_nonfinite: int = 0
+    distribution_totals: torch.Tensor | None = None
+    max_log_probability_gap: list[float] | None = None
 
 
 def _project(head, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -176,6 +179,7 @@ def compute_dopd_loss(
     cache_max_bytes: int,
     future_valid_length: int | None = None,
     block_alignment: str = "response",
+    log_diagnostics: bool = False,
 ) -> tuple[torch.Tensor, LossStats]:
     """Compute forward KL for one rank-local trajectory (micro-batch size 1)."""
 
@@ -265,6 +269,10 @@ def compute_dopd_loss(
         del teacher_outputs, teacher_hidden, teacher_logits
 
     losses = []
+    diagnostic_rows = []
+    diagnostic_peaks = []
+    # Bound diagnostic temporaries independently of response length and vocabulary size.
+    diagnostic_chunk_size = 16
     for selected_index, relative_position_tensor in enumerate(selected_positions):
         relative_position = int(relative_position_tensor.item())
         absolute_position = prompt_length + relative_position
@@ -313,6 +321,24 @@ def compute_dopd_loss(
                         stats.corrected_positions += 1
                 else:
                     stats.skipped_nonfinite += 1
+        if log_diagnostics:
+            diagnostic_rows.append(teacher_target)
+            diagnostic_end = selected_index + 1
+            if len(diagnostic_rows) == diagnostic_chunk_size or diagnostic_end == stats.loss_tokens:
+                diagnostic_start = diagnostic_end - len(diagnostic_rows)
+                diagnostic_slice = slice(diagnostic_start, diagnostic_end)
+                totals, peak = distribution_diagnostics(
+                    base_teacher_log_probs[diagnostic_slice],
+                    torch.stack(diagnostic_rows),
+                    student_log_probs[diagnostic_slice].detach(),
+                    selected_positions[diagnostic_slice],
+                )
+                if stats.distribution_totals is None:
+                    stats.distribution_totals = totals
+                else:
+                    stats.distribution_totals += totals
+                diagnostic_peaks.append(peak)
+                diagnostic_rows.clear()
         losses.append(
             topk_forward_kl(
                 teacher_target.unsqueeze(0),
@@ -321,6 +347,10 @@ def compute_dopd_loss(
             ).squeeze(0)
         )
 
+    if diagnostic_peaks:
+        peaks = torch.stack(diagnostic_peaks)
+        best_index = peaks[:, 0].argmax().reshape(1)
+        stats.max_log_probability_gap = peaks.index_select(0, best_index)[0].cpu().tolist()
     del shared_cache, base_teacher_log_probs
     return torch.stack(losses).mean(), stats
 

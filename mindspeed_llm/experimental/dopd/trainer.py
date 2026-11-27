@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import importlib
 import inspect
 import json
@@ -37,8 +38,11 @@ from mindspeed_llm.experimental.dopd.core import (
     response_valid_mask,
     sample_intermediate_state,
 )
+from mindspeed_llm.experimental.dopd.diagnostics import DISTRIBUTION_METRICS, response_diagnostics
 from mindspeed_llm.experimental.dopd.opdlm_data import (
+    OPDLM_ENABLE_THINKING,
     load_opdlm_records,
+    opdlm_prompt_messages,
     preprocess_opdlm_records,
     records_for_iteration,
     shuffled_epoch,
@@ -349,6 +353,7 @@ class DOPDTrainer:
         self.global_step = 0
         self.optimizer_step = 0
         self._load_resume_state()
+        self.first_iteration = self.global_step + 1
 
         if self.rank == 0:
             self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -691,18 +696,16 @@ class DOPDTrainer:
         iteration: int,
         trajectory_index: int,
         prompt,
-        response,
+        raw_response_ids: list[int],
+        response_ids: list[int],
+        response_stats: dict,
         record,
         seed: int,
         response_token_cap: int,
         verification: dict,
     ) -> dict:
-        response_ids = response[0].detach().cpu().tolist()
-        eos_id = self.tokenizer.eos_token_id
-        eos_found = eos_id is not None and int(eos_id) in response_ids
-        if eos_found:
-            response_ids = response_ids[: response_ids.index(int(eos_id))]
         prompt_ids = prompt[0].detach().cpu().tolist()
+        raw_end = len(response_ids) + int(response_stats["eos_generated"])
         return {
             "iteration": iteration,
             "rank": self.rank,
@@ -711,8 +714,8 @@ class DOPDTrainer:
             "response_token_cap": int(response_token_cap),
             "response_token_count": len(response_ids),
             "response_token_ids": response_ids,
-            "eos_generated": eos_found,
-            "hit_response_token_cap": not eos_found and len(response_ids) >= response_token_cap,
+            "raw_response_token_ids": raw_response_ids,
+            **response_stats,
             "domain": record.get("domain") if record else None,
             "source": record.get("source") if record else None,
             "question": record.get("question") if record else None,
@@ -726,27 +729,41 @@ class DOPDTrainer:
                 response_ids,
                 skip_special_tokens=True,
             ),
+            "raw_response": self.tokenizer.decode(
+                raw_response_ids[:raw_end],
+                skip_special_tokens=False,
+                clean_up_tokenization_spaces=False,
+            ),
             "verifier": verification,
         }
 
     def _write_rollout_audit(self, iteration: int, local_entries: list[dict]) -> None:
-        gathered = [None] * self.world_size
-        dist.all_gather_object(gathered, local_entries)
-        if self.rank != 0:
-            return
-        entries = [entry for rank_entries in gathered for entry in rank_entries]
-        entries.sort(key=lambda item: (item["rank"], item["local_trajectory_index"]))
+        audit_dir = self.output_dir / "rollout_audits"
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        audit_path = audit_dir / f"iteration_{iteration:04d}.jsonl"
+        # The checkpoint output filesystem is shared. Keep large response bodies off HCCL.
+        shards = [audit_dir / f".{audit_path.name}.rank{rank}.tmp" for rank in range(self.world_size)]
+        with shards[self.rank].open("w", encoding="utf-8") as stream:
+            for entry in sorted(local_entries, key=lambda item: item["local_trajectory_index"]):
+                stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        dist.barrier()
+        rank_zero_result(lambda: self._merge_rollout_audit(iteration, audit_path, shards))
+
+    def _merge_rollout_audit(self, iteration: int, audit_path: Path, shards: list[Path]) -> None:
+        entries = []
+        for shard in shards:
+            with shard.open(encoding="utf-8") as stream:
+                entries.extend(json.loads(line) for line in stream)
         if len(entries) != self.dopd_args.prompts_per_iteration:
             raise RuntimeError(
                 "rollout audit is incomplete: "
                 f"collected {len(entries)}, expected {self.dopd_args.prompts_per_iteration}"
             )
-        audit_dir = self.output_dir / "rollout_audits"
-        audit_dir.mkdir(parents=True, exist_ok=True)
-        audit_path = audit_dir / f"iteration_{iteration:04d}.jsonl"
-        with audit_path.open("w", encoding="utf-8") as stream:
+        partial_path = audit_path.with_suffix(".jsonl.tmp")
+        with partial_path.open("w", encoding="utf-8") as stream:
             for entry in entries:
                 stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        partial_path.replace(audit_path)
 
         summary = {
             "iteration": iteration,
@@ -775,9 +792,44 @@ class DOPDTrainer:
                 summary["failure_reasons"][reason] = (
                     summary["failure_reasons"].get(reason, 0) + 1
                 )
-        with (audit_dir / "summary.jsonl").open("a", encoding="utf-8") as stream:
+        with (audit_path.parent / "summary.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(summary, ensure_ascii=False) + "\n")
+        for shard in shards:
+            shard.unlink()
         logger.info_rank0(f"> Saved rollout/verifier audit to {audit_path}")
+
+    def _write_prompt_audit(self, iteration: int, prompts, records) -> None:
+        samples = {}
+        for prompt, record in zip(prompts, records):
+            domain = record["domain"]
+            if domain in samples:
+                continue
+            prompt_ids = prompt[0].detach().cpu().tolist()
+            rendered = self.tokenizer.decode(
+                prompt_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
+            )
+            system_header = "<|im_start|>system\n"
+            system_message = None
+            if rendered.startswith(system_header):
+                system_message = rendered[len(system_header):].split("<|im_end|>", 1)[0]
+            samples[domain] = {
+                "question": record["question"],
+                "input_message_roles": [message["role"] for message in opdlm_prompt_messages(record)],
+                "prompt_token_ids": prompt_ids,
+                "rendered_prompt": rendered,
+                "rendered_system_message": system_message,
+            }
+        template = json.dumps(self.tokenizer.chat_template, ensure_ascii=False, sort_keys=True)
+        payload = {
+            "iteration": iteration,
+            "tokenizer": self.tokenizer.name_or_path,
+            "chat_template_sha256": hashlib.sha256(template.encode("utf-8")).hexdigest(),
+            "enable_thinking": OPDLM_ENABLE_THINKING,
+            "samples_by_domain": samples,
+        }
+        path = self.output_dir / f"prompt_audit_iteration_{iteration:04d}.json"
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        logger.info_rank0(f"> Saved rendered OPDLM model input to {path}")
 
     def _official_iteration_inputs(self, iteration: int):
         pool = records_for_iteration(
@@ -854,6 +906,12 @@ class DOPDTrainer:
             raise RuntimeError(
                 f"rank {self.rank} received {len(prompts)} rollouts; expected {local_batch_size}"
             )
+        if (
+            self.dopd_args.log_training_diagnostics
+            and iteration == self.first_iteration
+            and self.opdlm_records is not None
+        ):
+            rank_zero_result(lambda: self._write_prompt_audit(iteration, prompts, records))
         prompt_batch, prompt_attention_mask = self._pad_prompts(prompts)
         responses, first_unmask_steps = block_diffusion_rollout(
             self.student,
@@ -957,6 +1015,7 @@ class DOPDTrainer:
             cache_max_bytes=self.dopd_args.teacher_cache_max_bytes,
             future_valid_length=int(future_valid.sum().item()),
             block_alignment=reconstruct_alignment,
+            log_diagnostics=correction_enabled and self.dopd_args.log_training_diagnostics,
         )
         return loss, stats, verification
 
@@ -1015,6 +1074,44 @@ class DOPDTrainer:
         rank_zero_result(publish)
         logger.info_rank0(f"> Saved d-OPD checkpoint to {target}")
 
+    def _reduce_diagnostics(self, distribution, local_peak, rollout, loss_tokens, eligible):
+        dist.all_reduce(distribution, op=dist.ReduceOp.SUM)
+        dist.all_reduce(rollout, op=dist.ReduceOp.SUM)
+        peaks = [None] * self.world_size
+        dist.all_gather_object(peaks, local_peak)
+        count, eos, truncated, repeat_sum = rollout.cpu().tolist()
+        if count != self.dopd_args.prompts_per_iteration:
+            raise RuntimeError(f"diagnostics counted {int(count)} rollouts; expected a full iteration")
+        metrics = {}
+        for name, total in zip(DISTRIBUTION_METRICS, distribution.cpu().tolist()):
+            denominator = eligible if name == "correction_delta" else loss_tokens
+            metrics[name] = total / denominator if denominator else None
+        metrics.update({
+            "teacher_entropy": metrics["teacher_entropy_after_correction"],
+            "teacher_top16_mass": metrics["teacher_top16_mass_after_correction"],
+            "top16_overlap_ratio": metrics["top16_overlap_ratio_after_correction"],
+            "correction_eligible_ratio": eligible / loss_tokens if loss_tokens else None,
+            "rollout_count": int(count),
+            "eos_rate": eos / count,
+            "truncation_rate": truncated / count,
+            "repeat_rate": repeat_sum / count,
+            "max_log_probability_difference_token": None,
+        })
+        best = max((peak for peak in peaks if peak is not None), key=lambda peak: peak[0], default=None)
+        if best is not None:
+            gap, position, token, teacher_logp, student_logp, rank, trajectory = best
+            metrics["max_log_probability_difference_token"] = {
+                "absolute_difference": gap if math.isfinite(gap) else None,
+                "token_id": int(token),
+                "token_text": self.tokenizer.decode([int(token)], skip_special_tokens=False),
+                "teacher_log_probability": teacher_logp if math.isfinite(teacher_logp) else None,
+                "student_log_probability": student_logp if math.isfinite(student_logp) else None,
+                "response_position": int(position),
+                "rank": rank,
+                "local_trajectory_index": trajectory,
+            }
+        return metrics
+
     def train(self):
         stop_after = self.dopd_args.stop_after_iteration or self.training_args.max_steps
         if self.global_step >= stop_after:
@@ -1033,6 +1130,16 @@ class DOPDTrainer:
             )
             local_loss = 0.0
             local_audit_entries = []
+            log_diagnostics = self.dopd_args.log_training_diagnostics
+            audit_limit = self.dopd_args.rollout_audit_iterations
+            audit_rollouts = audit_limit == -1 or iteration <= audit_limit
+            if log_diagnostics:
+                local_distribution = torch.zeros(
+                    len(DISTRIBUTION_METRICS), dtype=torch.float32, device=self.device
+                )
+                local_peak = None
+                rollout_count = eos_count = truncation_count = 0
+                repeat_sum = 0.0
             # loss/correction counters + per-domain total/correct counters.
             local_stats = torch.zeros(14, dtype=torch.float32, device=self.device)
             accumulation = self.training_args.gradient_accumulation_steps
@@ -1045,6 +1152,7 @@ class DOPDTrainer:
                 trajectory_seeds,
                 rollout_seed,
             ) = self._collect_rollouts(iteration, response_tokens)
+            raw_responses = responses.cpu().tolist() if audit_rollouts or log_diagnostics else None
             local_trajectories = responses.shape[0]
             order_generator = torch.Generator(device="cpu").manual_seed(rollout_seed + 23)
             training_order = torch.randperm(
@@ -1089,13 +1197,30 @@ class DOPDTrainer:
                     (loss * loss_scale).backward()
                 if active:
                     local_loss += float(loss.detach().item())
-                    if iteration <= self.dopd_args.rollout_audit_iterations:
+                    if raw_responses is not None:
+                        raw_response_ids = raw_responses[trajectory_index]
+                        response_ids, response_stats = response_diagnostics(
+                            raw_response_ids, self.tokenizer.eos_token_id, response_tokens
+                        )
+                    if log_diagnostics:
+                        rollout_count += 1
+                        eos_count += response_stats["eos_generated"]
+                        truncation_count += response_stats["hit_response_token_cap"]
+                        repeat_sum += response_stats["repeated_4gram_ratio"]
+                        if stats.distribution_totals is not None:
+                            local_distribution += stats.distribution_totals
+                        peak = stats.max_log_probability_gap
+                        if peak is not None and (local_peak is None or peak[0] > local_peak[0]):
+                            local_peak = (*peak, self.rank, trajectory_index)
+                    if audit_rollouts:
                         local_audit_entries.append(
                             self._rollout_audit_entry(
                                 iteration=iteration,
                                 trajectory_index=trajectory_index,
                                 prompt=prompts[trajectory_index],
-                                response=responses[trajectory_index : trajectory_index + 1],
+                                raw_response_ids=raw_response_ids,
+                                response_ids=response_ids,
+                                response_stats=response_stats,
                                 record=records[trajectory_index],
                                 seed=trajectory_seed,
                                 response_token_cap=response_tokens,
@@ -1138,7 +1263,7 @@ class DOPDTrainer:
                     self.optimizer_step += 1
             self.global_step = iteration
 
-            if iteration <= self.dopd_args.rollout_audit_iterations:
+            if audit_rollouts:
                 self._write_rollout_audit(iteration, local_audit_entries)
 
             loss_tensor = torch.tensor(local_loss, dtype=torch.float32, device=self.device)
@@ -1151,7 +1276,7 @@ class DOPDTrainer:
             dist.all_reduce(local_stats, op=dist.ReduceOp.SUM)
 
             mean_loss = loss_tensor.item() / self.dopd_args.prompts_per_iteration
-            if self.global_step % self.training_args.logging_steps == 0:
+            if log_diagnostics or self.global_step % self.training_args.logging_steps == 0:
                 elapsed = time.time() - start_time
                 metrics = {
                     "iteration": self.global_step,
@@ -1180,6 +1305,16 @@ class DOPDTrainer:
                     metrics[f"{domain}_accuracy"] = (
                         correct / total if total else None
                     )
+                if log_diagnostics:
+                    rollout_totals = torch.tensor(
+                        [rollout_count, eos_count, truncation_count, repeat_sum],
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+                    metrics.update(self._reduce_diagnostics(
+                        local_distribution, local_peak, rollout_totals,
+                        metrics["loss_tokens"], metrics["eligible_positions"],
+                    ))
                 logger.info_rank0("d-OPD " + " | ".join(f"{k}={v}" for k, v in metrics.items()))
                 if self.rank == 0:
                     with (self.output_dir / "metrics.jsonl").open("a", encoding="utf-8") as stream:

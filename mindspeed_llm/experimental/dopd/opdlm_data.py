@@ -16,6 +16,7 @@ SCIENCE_SUFFIX = (
 )
 SUPPORTED_DOMAINS = frozenset({"math", "science", "code", "chat"})
 REQUIRED_FIELDS = frozenset({"question", "ground_truth_answer", "domain", "source", "tests_json"})
+OPDLM_ENABLE_THINKING = False
 
 
 def load_opdlm_records(path: str | Path, expected_records: int = 61816) -> list[dict[str, Any]]:
@@ -107,18 +108,19 @@ def format_opdlm_question(record: dict[str, Any]) -> str:
     return question
 
 
+def opdlm_prompt_messages(record: dict[str, Any]) -> list[dict[str, str]]:
+    return [{"role": "user", "content": format_opdlm_question(record)}]
+
+
 def _tokenize_opdlm_prompt_batch(records: list[dict[str, Any]], tokenizer) -> list[list[int]]:
     """应用 Qwen 对话模板且明确禁用截断，与官方 OPDLM 预处理保持一致。"""
 
-    conversations = [
-        [{"role": "user", "content": format_opdlm_question(record)}]
-        for record in records
-    ]
+    conversations = [opdlm_prompt_messages(record) for record in records]
     token_ids = tokenizer.apply_chat_template(
         conversations,
         tokenize=True,
         add_generation_prompt=True,
-        enable_thinking=False,
+        enable_thinking=OPDLM_ENABLE_THINKING,
         truncation=False,
         return_dict=False,
     )

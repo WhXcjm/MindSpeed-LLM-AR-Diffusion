@@ -124,12 +124,16 @@ class DOPDArguments:
         default=False,
         metadata={"help": "Apply future correction only to trajectories accepted by verifier."},
     )
+    log_training_diagnostics: bool = field(
+        default=False,
+        metadata={"help": "Log full-distribution and rollout metrics after every outer iteration."},
+    )
     rollout_audit_iterations: int = field(
         default=0,
         metadata={
             "help": (
                 "保存前 N 个外层迭代的完整 rollout、verifier 判定和失败原因；"
-                "0 表示关闭。"
+                "0 表示关闭，-1 表示全程（包括续训）。"
             )
         },
     )
@@ -224,6 +228,6 @@ class DOPDArguments:
             raise ValueError("dopd.correctness_gate=true requires dopd.verifier=module:function")
         if self.active_ranks_per_optimizer_step < 0:
             raise ValueError("dopd.active_ranks_per_optimizer_step cannot be negative")
-        if self.rollout_audit_iterations < 0:
-            raise ValueError("dopd.rollout_audit_iterations cannot be negative")
+        if self.rollout_audit_iterations < -1:
+            raise ValueError("dopd.rollout_audit_iterations must be -1 or non-negative")
 
