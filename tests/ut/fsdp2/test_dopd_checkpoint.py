@@ -12,7 +12,9 @@ from mindspeed_llm.experimental.dopd.checkpoint import (
     publish_checkpoint,
     stage_checkpoint,
     validate_dcp,
+    validate_resume_output,
 )
+from mindspeed_llm.experimental.dopd.training_logs import archive_logs_after_resume
 
 
 @pytest.mark.parametrize(
@@ -108,3 +110,43 @@ def test_latest_reader_holds_publication_lock(tmp_path):
         with pytest.raises(Timeout):
             with FileLock(str(latest / ".checkpoint.lock"), timeout=0):
                 pytest.fail("A writer could remove a checkpoint while it was being read")
+
+
+def test_same_output_must_not_resume_behind_published_checkpoint(tmp_path):
+    latest = tmp_path / "latest"
+    published = latest / "global_step_400_final"
+    published.mkdir(parents=True)
+    (published / ".metadata").touch()
+    (latest / ".pending-450").mkdir()
+
+    with pytest.raises(ValueError, match="newer checkpoint"):
+        validate_resume_output(tmp_path, 350)
+    validate_resume_output(tmp_path, 400)
+
+
+def test_resume_archives_later_rollouts_and_trims_incomplete_or_duplicate_logs(tmp_path):
+    audit = tmp_path / "rollout_audits"
+    audit.mkdir()
+    summary = audit / "summary.jsonl"
+    summary_text = '{"iteration":350,"total":128}\n{"iteration":351,"total":128}\n'
+    summary.write_text(summary_text, encoding="utf-8")
+    kept_rollout = audit / "iteration_0350.jsonl"
+    kept_rollout.write_text("kept rollout", encoding="utf-8")
+    abandoned_rollout = audit / "iteration_0351.jsonl"
+    abandoned_rollout.write_text("old rollout", encoding="utf-8")
+    prompt = tmp_path / "prompt_audit_iteration_0351.json"
+    prompt.write_text("old prompt", encoding="utf-8")
+    metrics = tmp_path / "metrics.jsonl"
+    metrics_text = '{"iteration":350,"loss":2}\n{"iteration":350,"loss":1}\n{"iteration":351'
+    metrics.write_text(metrics_text, encoding="utf-8")
+
+    archive = archive_logs_after_resume(tmp_path, 350)
+    assert archive.parent == tmp_path / "log_history"
+    assert (archive / metrics.name).read_text(encoding="utf-8") == metrics_text
+    assert (archive / "rollout_audits" / summary.name).read_text(encoding="utf-8") == summary_text
+    assert (archive / "rollout_audits" / abandoned_rollout.name).read_text(encoding="utf-8") == "old rollout"
+    assert (archive / prompt.name).read_text(encoding="utf-8") == "old prompt"
+    assert metrics.read_text(encoding="utf-8") == '{"iteration":350,"loss":1}\n'
+    assert summary.read_text(encoding="utf-8") == '{"iteration":350,"total":128}\n'
+    assert kept_rollout.is_file() and not abandoned_rollout.exists() and not prompt.exists()
+    assert archive_logs_after_resume(tmp_path, 350) is None

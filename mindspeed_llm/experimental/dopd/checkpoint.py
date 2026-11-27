@@ -39,6 +39,17 @@ def _published(root):
     return [path for _, _, path in sorted(checkpoints)]
 
 
+def validate_resume_output(path: Path, iteration: int) -> None:
+    for root in (path / "latest", path / "checkpoints"):
+        if root.is_dir():
+            for checkpoint in _published(root):
+                if int(_STEP_NAME.fullmatch(checkpoint.name)[1]) > iteration:
+                    raise ValueError(
+                        f"Output already contains newer checkpoint {checkpoint}; "
+                        "resume from that checkpoint or choose a fresh output directory"
+                    )
+
+
 def stage_checkpoint(root, step):
     if root.is_symlink():
         raise ValueError(f"Cannot write new checkpoint versions through a symlink: {root}")
@@ -145,6 +156,19 @@ def rank_zero_result(action):
     if error is not None:
         raise RuntimeError(error)
     return result
+
+
+@contextmanager
+def lock_training_output(path):
+    """Give one distributed trainer write access to its output directory."""
+    path = Path(path)
+    with ExitStack() as stack:
+        def acquire():
+            path.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(FileLock(str(path / ".training.lock"), timeout=0))
+
+        rank_zero_result(acquire)
+        yield
 
 
 @contextmanager

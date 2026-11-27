@@ -122,6 +122,11 @@ INFERENCE_CONFIG='examples/fsdp2/qwen3_dopd/dopd_qwen3_1.7b_fsdp2_A2_official(PR
 
 固定 GSM8K 200 题的同口径对比用 [`ab/run.sh … eval-group <组名>`](ab/README.md#5-评测两个训练组并汇总)，每组依次跑 AR 和该组边界下的扩散。
 
+`ab/run.sh … export <组名> <轮次>` 可以导出任意已保存轮次。再用
+`eval-group <组名> --iteration <轮次>` 评测对应权重。评测仓的 `scripts/dopd_eval.py`
+支持直接指定 HF 模型目录和 `--dataset fixed200` 或 `--dataset full`。
+历史配置路径 `dopd_qwen3_1.7b_fsdp2_A2.yaml` 仍可供原有调用者使用。
+
 论文六项基准使用 OPDLM 的零样本任务模板与评分。导出 HF 权重后，可在 OPDLM 仓库中使用以下评测入口和附录 C.4 的解码参数。[OPDLM 评测入口](https://github.com/divelab/OPDLM/blob/3bb8bf60a882131aedccf43575f896be95eda0f0/pure_inference/eval.py)
 
 ```bash
@@ -160,3 +165,4 @@ torchrun --nproc_per_node 8 --nnodes 1 --node_rank 0 \
 - `correction_delta` 是每个可修正位置上教师前后分布的总变差距离，再对这些位置取平均。`correction_eligible_ratio` 是可修正位置占 KL 位置的比例。分母为零时，对应字段为 `null`。`max_log_probability_difference_token` 在该轮全词表与全部 KL 位置上搜索修正后教师与学生的最大绝对 log 概率差，记录 token、两侧 log 概率、回答位置、rank 和样本序号。
 - `eos_rate` 是产生 EOS 的样本占比，`truncation_rate` 是耗尽本轮 token 预算且没有 EOS 的样本占比。`repeat_rate` 对每条回答计算 `1 - 不同 4-gram 数 / 4-gram 总数`，再按样本取平均。只统计首个 EOS 前的回答 token，少于四个 token 时取 0。
 - `rollout_audits/iteration_XXXX.jsonl` 保存题面、实际渲染的 prompt、完整回答、原始 rollout token 缓冲区、长度、EOS、重复率和 verifier 结果。`raw_response` 保留特殊标记并截止于首个 EOS（含 EOS），`raw_response_token_ids` 还包含 rollout 缓冲区中的尾部，便于复查。OPDLM 首个运行轮次还会写 `prompt_audit_iteration_XXXX.json`，供核对实际输入 token、消息角色、chat template 摘要和已渲染的系统消息。
+- 在原输出目录恢复时，已超出恢复点的记录移入 `log_history/`，新的指标和审计从恢复点的下一轮接续。若输出目录已有更高轮次的 checkpoint，使用该 checkpoint 或独立输出目录。

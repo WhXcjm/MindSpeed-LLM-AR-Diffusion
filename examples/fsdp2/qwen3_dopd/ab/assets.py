@@ -100,7 +100,7 @@ def prepare(source, destination):
         raise ValueError("Registering MASK changed normal prompt tokenization")
 
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".dopd50-models-", dir=destination.parent) as temp:
+    with tempfile.TemporaryDirectory(prefix=".dopd-models-", dir=destination.parent) as temp:
         staging = Path(temp) / "models"
         staging.mkdir()
         for name, model_type, arch in (

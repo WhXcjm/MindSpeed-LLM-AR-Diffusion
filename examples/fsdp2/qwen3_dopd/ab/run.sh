@@ -16,12 +16,12 @@ Usage: bash run.sh PATHS.env COMMAND [ARGS]
 Training container:
   prepare
   train baseline|combined|kl_only|prompt_only|kl+prompt|EOS_loss_only|official
-  export GROUP
+  export GROUP [iteration (default 50) | latest]
   resume GROUP [iteration (default 50) | latest]
 
 Evaluation container:
   eval original-ar|init-ar|init-diffusion|baseline50|combined50 [--limit N] [--block-alignment response|prompt]
-  eval-group GROUP [--limit N] [--block-alignment response|prompt]
+  eval-group GROUP [--iteration N] [--dataset fixed200|full] [--limit N] [--block-alignment response|prompt]
   compare
 EOF
 }
@@ -95,6 +95,14 @@ inspect_checkpoint() {
         --reconstruct-block-alignment "$reconstruct_alignment" --exclude-eos-from-loss "$exclude_eos"
 }
 
+export_name() {
+    if [[ "$2" == 50 ]]; then
+        printf '%s50\n' "$1"
+    else
+        printf '%s-%s\n' "$1" "$2"
+    fi
+}
+
 run_training() {
     local action=$1 iteration=${2:-50} checkpoint existing step log info
     local -a stopping
@@ -150,7 +158,7 @@ run_evaluation() {
     mkdir -p -- "$RUN_ROOT/eval-logs"
     log=$(mktemp "$RUN_ROOT/eval-logs/$name.XXXXXX")
     python -m torch.distributed.run --standalone --nproc_per_node="$EVAL_NPUS" \
-        scripts/dopd50_eval.py --model "$model" --tokenizer "$QWEN3_MODEL" --mode "$mode" --device npu \
+        "$eval_entry" --model "$model" --tokenizer "$QWEN3_MODEL" --mode "$mode" --device npu \
         --block-alignment "$alignment" --output-dir "$output_root/$name" \
         "${extra[@]}" 2>&1 | tee "$log"
 }
@@ -167,18 +175,42 @@ case "$COMMAND" in
         run_training "$COMMAND" "${2:-50}"
         ;;
     export)
-        [[ $# -eq 1 ]] || fail "export takes a training group."
+        [[ $# -ge 1 && $# -le 2 ]] || fail "export takes a training group and optional iteration or latest."
         train_group "$1"
+        iteration=${2:-50}
+        if [[ "$iteration" == latest ]]; then
+            checkpoint="$train_dir/latest"
+            expected_iteration=
+        else
+            [[ "$iteration" =~ ^[1-9][0-9]*$ ]] || fail "Iteration must be a positive integer or latest."
+            checkpoint="$train_dir/checkpoints/global_step_$iteration"
+            if [[ ! -f "$checkpoint/.metadata" ]]; then
+                checkpoint="$train_dir/latest"
+            fi
+            expected_iteration=$iteration
+        fi
+        info=$(inspect_checkpoint "$checkpoint" "$expected_iteration" --allow-model-only)
+        readarray -t source < <(python -c '
+import json
+import sys
+
+info = json.load(sys.stdin)
+sys.stdout.reconfigure(newline="\n")
+print(info["global_step"])
+print(info["checkpoint"])
+' <<< "$info")
+        [[ ${#source[@]} -eq 2 ]] || fail "Cannot read checkpoint identity."
         export_root="$RUN_ROOT/exports"
-        destination="$export_root/${group}50"
+        name=$(export_name "$group" "${source[0]}")
+        destination="$export_root/$name"
         [[ -r "$EVAL_REPO/scripts/prepare_dopd_hf_checkpoint.py" ]] || fail "Evaluation checkout not found: $EVAL_REPO"
         [[ -r "$MODELS/a2d-init-hf/config.json" ]] || fail "Run prepare first."
         [[ ! -e "$destination" ]] || fail "Export already exists: $destination"
         mkdir -p -- "$export_root"
-        stage=$(mktemp -d "$export_root/.${group}50.XXXXXX")
-        inspect_checkpoint "$ckpt50" 50 --allow-model-only > "$stage/source_dcp.json"
+        stage=$(mktemp -d "$export_root/.$name.XXXXXX")
+        printf '%s\n' "$info" > "$stage/source_dcp.json"
         cd -- "$TRAIN_REPO"
-        checkpoint_assets export-weights "$ckpt50" "$stage"
+        checkpoint_assets export-weights "${source[1]}" "$stage"
         python "$EVAL_REPO/scripts/prepare_dopd_hf_checkpoint.py" \
             --source-model-dir "$MODELS/a2d-init-hf" --output-dir "$stage" --mask-token-id 151669
         mv -T -- "$stage" "$destination"
@@ -192,8 +224,6 @@ case "$COMMAND" in
         alignment=response
         if [[ "$COMMAND" == eval-group ]]; then
             train_group "$group"
-            model="$RUN_ROOT/exports/${group}50"
-            group="${group}50"
             alignment=$eval_alignment
         else
             case "$group" in
@@ -207,12 +237,22 @@ case "$COMMAND" in
         fi
         override=
         limit=
+        iteration=50
+        dataset=fixed200
         while [[ $# -gt 0 ]]; do
             [[ $# -ge 2 ]] || fail "Missing value for $1."
             case "$1" in
                 --limit)
-                    [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] && (( $2 <= 200 )) || fail "Limit must be between 1 and 200."
+                    [[ "$2" =~ ^[1-9][0-9]{0,3}$ ]] || fail "Limit must be a positive integer."
                     limit=$2 ;;
+                --iteration)
+                    [[ "$COMMAND" == eval-group && "$2" =~ ^[1-9][0-9]*$ ]] \
+                        || fail "Only eval-group accepts a positive checkpoint iteration."
+                    iteration=$2 ;;
+                --dataset)
+                    [[ "$COMMAND" == eval-group && ( "$2" == fixed200 || "$2" == full ) ]] \
+                        || fail "Only eval-group accepts fixed200 or full."
+                    dataset=$2 ;;
                 --block-alignment)
                     [[ "$mode" == diffusion && ( "$2" == response || "$2" == prompt ) ]] \
                         || fail "Block-alignment overrides apply only to diffusion and must be response or prompt."
@@ -221,6 +261,10 @@ case "$COMMAND" in
             esac
             shift 2
         done
+        if [[ "$COMMAND" == eval-group ]]; then
+            group=$(export_name "$group" "$iteration")
+            model="$RUN_ROOT/exports/$group"
+        fi
         output_root="$RUN_ROOT/eval"
         extra=()
         if [[ -n "$override" ]]; then
@@ -229,12 +273,25 @@ case "$COMMAND" in
         elif [[ "$COMMAND" == eval-group ]]; then
             output_root="$RUN_ROOT/eval-groups"
         fi
+        max_items=200
+        if [[ "$dataset" == full ]]; then
+            output_root="$output_root-full"
+            max_items=1319
+        fi
         if [[ -n "$limit" ]]; then
+            (( limit <= max_items )) || fail "Limit must be between 1 and $max_items."
             output_root="$output_root-smoke-$limit"
             extra+=(--limit "$limit")
         fi
         [[ "$EVAL_NPUS" =~ ^[1-9][0-9]*$ ]] || fail "EVAL_NPUS must be a positive integer."
-        [[ -r "$EVAL_REPO/scripts/dopd50_eval.py" ]] || fail "Evaluation checkout not found: $EVAL_REPO"
+        eval_entry=scripts/dopd_eval.py
+        if [[ -r "$EVAL_REPO/$eval_entry" ]]; then
+            extra+=(--dataset "$dataset")
+        else
+            eval_entry=scripts/dopd50_eval.py
+            [[ "$dataset" == fixed200 && -r "$EVAL_REPO/$eval_entry" ]] \
+                || fail "The requested evaluation needs the current evaluation checkout: $EVAL_REPO"
+        fi
         [[ -r "$model/config.json" ]] || fail "Prepared model/export not found: $model"
         cd -- "$EVAL_REPO"
         export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"

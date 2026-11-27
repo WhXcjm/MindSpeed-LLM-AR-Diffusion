@@ -1,4 +1,4 @@
-"""Combine the five full GSM8K runs after verifying that the input pairs match."""
+"""Combine the five fixed-sample GSM8K runs after checking the paired inputs."""
 
 import argparse
 import json

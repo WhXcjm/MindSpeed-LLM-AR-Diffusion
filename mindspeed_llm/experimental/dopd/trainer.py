@@ -25,11 +25,13 @@ from transformers import AutoConfig, AutoModelForCausalLM, Qwen3Config
 from mindspeed_llm.experimental.dopd.checkpoint import (
     CHECKPOINT_META,
     checkpoint_plan,
+    lock_training_output,
     open_distributed_checkpoint,
     publish_checkpoint,
     rank_zero_result,
     stage_checkpoint,
     validate_dcp,
+    validate_resume_output,
 )
 from mindspeed_llm.experimental.dopd.config import DOPDArguments
 from mindspeed_llm.experimental.dopd.core import (
@@ -50,6 +52,7 @@ from mindspeed_llm.experimental.dopd.opdlm_data import (
 )
 from mindspeed_llm.experimental.dopd.rollout import block_diffusion_rollout
 from mindspeed_llm.experimental.dopd.scoring import compute_dopd_loss
+from mindspeed_llm.experimental.dopd.training_logs import archive_logs_after_resume
 from mindspeed_llm.fsdp2.checkpoint.checkpoint_manager import CheckpointManager
 from mindspeed_llm.fsdp2.data.data_factory import DataFactory
 from mindspeed_llm.fsdp2.data.template import get_template_and_fix_tokenizer
@@ -200,11 +203,11 @@ class DOPDTrainer:
             self.training_args.resume_from_checkpoint is None
             and any(
                 (self.output_dir / name).exists() or (self.output_dir / name).is_symlink()
-                for name in ("checkpoints", "latest")
+                for name in ("checkpoints", "latest", "metrics.jsonl", "rollout_audits")
             )
         ):
             raise FileExistsError(
-                f"{self.output_dir} already contains checkpoints; use a new output_dir or resume explicitly"
+                f"{self.output_dir} already contains training outputs; use a new output_dir or resume explicitly"
             )
         self.verifier = _load_verifier(self.dopd_args.verifier)
         self.tokenizer = TokenizerFactory.create(self.model_args)
@@ -354,6 +357,10 @@ class DOPDTrainer:
         self.optimizer_step = 0
         self._load_resume_state()
         self.first_iteration = self.global_step + 1
+        if self.training_args.resume_from_checkpoint:
+            archive = rank_zero_result(self._prepare_resumed_output)
+            if archive is not None:
+                logger.info_rank0(f"> Archived superseded iteration logs to {archive}")
 
         if self.rank == 0:
             self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -612,6 +619,10 @@ class DOPDTrainer:
             for _ in range(target_batches):
                 self._next_batch()
         logger.info_rank0(f"> Resumed d-OPD at iteration {self.global_step}")
+
+    def _prepare_resumed_output(self):
+        validate_resume_output(self.output_dir, self.global_step)
+        return archive_logs_after_resume(self.output_dir, self.global_step)
 
     def _next_batch(self):
         if self.data_iterator is None:
@@ -1374,6 +1385,7 @@ def main():
             logger.info_plain_rank0(f"[{group_name}]")
             for item in fields(group):
                 logger.info_plain_rank0(f"  {item.name}: {getattr(group, item.name)}")
-    trainer = DOPDTrainer(args)
-    trainer.train()
+    with lock_training_output(args.training.output_dir):
+        trainer = DOPDTrainer(args)
+        trainer.train()
 
